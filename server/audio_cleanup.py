@@ -38,9 +38,8 @@ log = logging.getLogger("sound_hub.audio_cleanup")
 
 # How often to sweep the directory. Not configurable (only retention_hours
 # and max_size_bytes are) — hourly is comfortably finer-grained than the 3h
-# retention floor needs, matching poller.TRIGGER_EVENTS_PRUNE_INTERVAL_S's
-# reasoning: day/hour-granularity retention doesn't need frequent checks,
-# this just keeps steady-state sweeps small.
+# retention floor needs: day/hour-granularity retention doesn't need frequent
+# checks, this just keeps steady-state sweeps small.
 AUDIO_CLEANUP_INTERVAL_S = 3600.0
 
 

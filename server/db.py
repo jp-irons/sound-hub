@@ -12,6 +12,7 @@ node's live GPS EMA — an in-memory hub-side average, see registry.py —
 through its surveyed array offset) or via a manual PUT /api/origin
 override.  Once set it survives all node restarts/removals.
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -461,6 +462,15 @@ REJECTED = "rejected"
 # deliberately, to avoid a footgun where an existing deployment's
 # soundhub.conf doesn't define it.
 TRIGGER_EVENTS_RETENTION_HOURS = 6
+
+# prune_trigger_events() deletes this many rows per transaction, pausing in
+# between. SQLite has one writer at a time and connect() lets the others wait
+# 5s: deleting an hour's ~1M rows in one go held them up for longer, and
+# sentinel saves failed with "database is locked" (2026-12-26). The pause
+# exceeds SQLite's longest busy retry delay (100ms), so a waiting writer
+# always gets its turn.
+TRIGGER_EVENTS_PRUNE_BATCH = 10_000
+TRIGGER_EVENTS_PRUNE_PAUSE_S = 0.15
 
 # How long raw GPS trial fixes are kept. ~17k rows per node per day at the
 # default 5s poll, so 5 nodes settle at ~2.6M rows. Long enough for both
@@ -1719,28 +1729,32 @@ async def prune_trigger_events(retention_hours: int = TRIGGER_EVENTS_RETENTION_H
     number of rows deleted.
 
     t_us is node-clock UTC microseconds (not a hub wall-clock timestamp), so
-    the cutoff is computed the same way for a correct comparison. Intended
-    to be called periodically from the poller (see poller.run()) rather than
-    on every poll tick — an hour-granularity retention window doesn't need
-    sub-minute precision, and this table is large enough that a tighter
-    cadence would just be unnecessary write churn.
+    the cutoff is computed the same way for a correct comparison. Called
+    periodically from the poller (see poller.run()).
 
-    The very first call against an already-large, never-pruned table can
-    delete a large fraction of it in one transaction — consider running an
-    equivalent one-off `DELETE FROM trigger_events WHERE t_us < ...` via the
-    sqlite3 CLI at a quiet moment first, same as the index migration above,
-    rather than letting it happen cold on a live server.
+    Deletes oldest first in short transactions, so other writers are never
+    held up for long however big the backlog is (see
+    TRIGGER_EVENTS_PRUNE_BATCH). Stopping part-way is harmless: the next call
+    picks up the rest.
     """
     cutoff_us = int(
         (datetime.now(timezone.utc) - timedelta(hours=retention_hours)).timestamp()
         * 1_000_000
     )
     async with connect() as conn:
-        cursor = await conn.execute(
-            "DELETE FROM trigger_events WHERE t_us < ?", (cutoff_us,)
-        )
-        await conn.commit()
-        return cursor.rowcount if cursor.rowcount is not None and cursor.rowcount > 0 else 0
+        deleted = 0
+        while True:
+            cursor = await conn.execute(
+                """DELETE FROM trigger_events WHERE id IN (
+                       SELECT id FROM trigger_events WHERE t_us < ?
+                       ORDER BY t_us LIMIT ?)""",
+                (cutoff_us, TRIGGER_EVENTS_PRUNE_BATCH),
+            )
+            await conn.commit()
+            deleted += cursor.rowcount
+            if cursor.rowcount < TRIGGER_EVENTS_PRUNE_BATCH:
+                return deleted
+            await asyncio.sleep(TRIGGER_EVENTS_PRUNE_PAUSE_S)
 
 
 async def rollup_trigger_events() -> int:

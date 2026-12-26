@@ -159,23 +159,30 @@ async def _pull_and_analyze_one(node_id: str, t_start_us: int, t_end_us: int) ->
     log.info("sentinel pull %s — %.2fs, %d bytes",
               node_id, pull_elapsed, len(wav_bytes))
 
-    os.makedirs(routes._AUDIO_DIR, exist_ok=True)
-    fname = f"sentinel_{node_id}_{actual_start_us}.wav"
-    fpath = os.path.join(routes._AUDIO_DIR, fname)
-    with open(fpath, "wb") as fh:
-        fh.write(wav_bytes)
-
-    # NOT _save_direct_pull_audio — that helper deliberately skips
-    # BirdNET (a TDOA-corroboration pull already knows the species from
-    # the origin detection). A sentinel pull has no such foreknowledge;
-    # every window must actually be analyzed, so this goes through
-    # Track B1's shared pipeline instead (triggered=False: nothing on
-    # this node's own AudioTrigger fired, the hub just asked).
     analyze_started = time.monotonic()
-    await routes._analyze_and_persist_detection(
-        node_id=node_id, fname=fname, fpath=fpath, bytes_len=len(wav_bytes),
-        t_start_us=actual_start_us, t_end_us=actual_end_us, triggered=False,
-    )
+    try:
+        os.makedirs(routes._AUDIO_DIR, exist_ok=True)
+        fname = f"sentinel_{node_id}_{actual_start_us}.wav"
+        fpath = os.path.join(routes._AUDIO_DIR, fname)
+        with open(fpath, "wb") as fh:
+            fh.write(wav_bytes)
+
+        # NOT _save_direct_pull_audio — that helper deliberately skips
+        # BirdNET (a TDOA-corroboration pull already knows the species from
+        # the origin detection). A sentinel pull has no such foreknowledge;
+        # every window must actually be analyzed, so this goes through
+        # Track B1's shared pipeline instead (triggered=False: nothing on
+        # this node's own AudioTrigger fired, the hub just asked).
+        await routes._analyze_and_persist_detection(
+            node_id=node_id, fname=fname, fpath=fpath, bytes_len=len(wav_bytes),
+            t_start_us=actual_start_us, t_end_us=actual_end_us, triggered=False,
+        )
+    except Exception:
+        # Costs this one window. Escaping would end _node_worker and discard
+        # the node's queued windows too.
+        log.exception("sentinel analyze %s — failed after %.2fs, window lost",
+                      node_id, time.monotonic() - analyze_started)
+        return
     analyze_elapsed = time.monotonic() - analyze_started
     log.info(
         "sentinel analyze %s — %.2fs (pull %.2fs, total %.2fs)",

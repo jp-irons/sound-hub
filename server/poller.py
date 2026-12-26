@@ -14,12 +14,10 @@ from . import config, db, registry, routes
 
 log = logging.getLogger("sound_hub.poller")
 
-# How often (seconds) to run db.prune_trigger_events. A day-granularity
-# retention window doesn't need to be checked every STATUS_POLL_INTERVAL_S
-# (5s) tick — that would just be unnecessary DELETE churn against a large
-# table. Once an hour is frequent enough that steady-state prunes stay small
-# (only the rows that cross the retention boundary since the last run).
-TRIGGER_EVENTS_PRUNE_INTERVAL_S = 3600.0
+# How often (seconds) to run db.prune_trigger_events. Polling waits for the
+# prune, and five nodes log ~1M rows an hour, so little and often: ~90k rows
+# every 5 minutes takes a couple of seconds.
+TRIGGER_EVENTS_PRUNE_INTERVAL_S = 300.0
 
 # How often (seconds) to run db.rollup_trigger_events. Every 5 minutes keeps
 # trigger_event_rollups reasonably current without adding meaningful load —
