@@ -5,6 +5,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import { apiFetch } from '../auth.js'
 import { formatTime, formatDateTime } from './DetectionFormat.jsx'
+import GpsTrialPanel from './GpsTrialPanel.jsx'
 import { useIsMobile } from '../hooks/useBreakpoint.js'
 import { MOMENT_OPTIONS, isQuickMoment, startOfDay, endOfDay } from '../utils/detectionFilters.js'
 
@@ -455,7 +456,7 @@ export default function AnalyticsTab({ isAdmin = false }) {
     setMoment(key)
   }
 
-  const [activeSubTab, setActiveSubTab] = useState('events') // 'events' | 'trigger'
+  const [activeSubTab, setActiveSubTab] = useState('events') // 'events' | 'trigger' | 'tdoa' | 'gps'
   const [eventsDetailOpen, setEventsDetailOpen] = useState(false)
 
   // Push events — same deliberate-query model as the trigger diagnostics
@@ -780,7 +781,9 @@ export default function AnalyticsTab({ isAdmin = false }) {
           looking at pushes or trigger diagnostics, since they're usually the
           same investigation from two angles. Date range/Custom is a local
           fork (TRIGGER_DATE_PRESETS above); Moment stays shared with the
-          Detections tab's sun-relative vocabulary. */}
+          Detections tab's sun-relative vocabulary. Hidden for the GPS trial,
+          which has its own range picker. */}
+      {activeSubTab !== 'gps' && <>
       <div style={{ ...sty.toolbar, gap: 8, flexWrap: 'wrap' }}>
         {TRIGGER_DATE_PRESETS.map(p => (
           <button key={p.key} style={sty.presetBtn(datePreset === p.key)} onClick={() => chooseDatePreset(p.key)}>
@@ -820,6 +823,7 @@ export default function AnalyticsTab({ isAdmin = false }) {
           Refresh
         </button>
       </div>
+      </>}
 
       <div style={sty.subTabBar}>
         <button
@@ -840,7 +844,15 @@ export default function AnalyticsTab({ isAdmin = false }) {
         >
           Localisation
         </button>
+        <button
+          style={{ ...sty.subTabBtn, ...(activeSubTab === 'gps' ? sty.subTabBtnActive : {}) }}
+          onClick={() => setActiveSubTab('gps')}
+        >
+          GPS trial
+        </button>
       </div>
+
+      {activeSubTab === 'gps' && <GpsTrialPanel isAdmin={isAdmin} sty={sty} />}
 
       {activeSubTab === 'events' && (
         <>

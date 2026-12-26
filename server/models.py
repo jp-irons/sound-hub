@@ -735,6 +735,91 @@ class TriggerDiagAnalytics(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class GpsTrialNode(BaseModel):
+    """One node's logged fixes over the selected range."""
+    node_id: str = Field(alias="nodeId")
+    fixes: int
+    used_fixes: int = Field(alias="usedFixes")
+    low_precision_fixes: int = Field(
+        alias="lowPrecisionFixes",
+        description="Fixes from firmware without full-precision GPS — not used",
+    )
+    avg_satellites: Optional[float] = Field(alias="avgSatellites")
+    avg_hdop: Optional[float] = Field(alias="avgHdop")
+    first_ms: int = Field(alias="firstMs")
+    last_ms: int = Field(alias="lastMs")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialReference(BaseModel):
+    horizontal_m: float = Field(alias="horizontalM")
+    height_m: float = Field(alias="heightM", description="nodeB above nodeA")
+    source: Literal["measured", "surveyed"]
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialWindow(BaseModel):
+    start_ms: int = Field(alias="startMs")
+    horizontal_m: float = Field(alias="horizontalM")
+    height_m: float = Field(alias="heightM")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialPeriod(BaseModel):
+    """Results for one averaging period. Errors are None without a reference."""
+    minutes: int
+    count: int
+    median_error_m: Optional[float] = Field(alias="medianErrorM")
+    worst_error_m: Optional[float] = Field(alias="worstErrorM")
+    median_height_error_m: Optional[float] = Field(alias="medianHeightErrorM")
+    worst_height_error_m: Optional[float] = Field(alias="worstHeightErrorM")
+    scatter_m: Optional[float] = Field(
+        alias="scatterM", description="Largest horizontal shift from the pair's own mean"
+    )
+    windows: list[GpsTrialWindow] = Field(description="Longest period only")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialPair(BaseModel):
+    node_a: str = Field(alias="nodeA")
+    node_b: str = Field(alias="nodeB")
+    common_minutes: int = Field(alias="commonMinutes")
+    reference: Optional[GpsTrialReference]
+    gps_horizontal_m: Optional[float] = Field(alias="gpsHorizontalM")
+    gps_height_m: Optional[float] = Field(alias="gpsHeightM")
+    periods: list[GpsTrialPeriod]
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialAnalytics(BaseModel):
+    """Response for GET /api/analytics/gps-trial."""
+    since_ms: int = Field(alias="sinceMs")
+    until_ms: int = Field(alias="untilMs")
+    nodes: list[GpsTrialNode]
+    pairs: list[GpsTrialPair]
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class GpsTrialDistance(BaseModel):
+    """Body for PUT /api/analytics/gps-trial/distances/{node_a}/{node_b}."""
+    distance_m: float = Field(alias="distanceM", gt=0, description="Straight-line, antenna to antenna")
+    height_m: float = Field(default=0.0, alias="heightM", description="node_b above node_a")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="after")
+    def _height_within_distance(self):
+        if abs(self.height_m) > self.distance_m:
+            raise ValueError("Height difference cannot exceed the straight-line distance")
+        return self
+
+
 class RatioHistogramBucket(BaseModel):
     """One bin of a trigger_ratio_histogram() result.
 

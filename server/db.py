@@ -213,6 +213,32 @@ CREATE TABLE IF NOT EXISTS trigger_event_rollups (
     PRIMARY KEY (node_id, bucket_start_us)
 );
 
+-- GPS positioning trial: one row per status poll that returned a valid fix,
+-- logged unfiltered so different quality gates and averaging periods can be
+-- tried afterwards. hdop is NULL for nodes on firmware older than the
+-- full-precision GPS change, whose coordinates are rounded to metre-size
+-- steps — the comparison skips those rows. Pruned by prune_gps_fixes().
+CREATE TABLE IF NOT EXISTS gps_fixes (
+    t_ms       INTEGER NOT NULL,  -- hub UTC epoch milliseconds when polled
+    node_id    TEXT NOT NULL,
+    lat        REAL NOT NULL,
+    lon        REAL NOT NULL,
+    alt_m      REAL,
+    satellites INTEGER,
+    hdop       REAL,
+    PRIMARY KEY (t_ms, node_id)
+) WITHOUT ROWID;
+
+-- Taped antenna-to-antenna distances for the GPS trial. node_a < node_b.
+CREATE TABLE IF NOT EXISTS gps_trial_distances (
+    node_a     TEXT NOT NULL,
+    node_b     TEXT NOT NULL,
+    distance_m REAL NOT NULL,  -- straight-line (slant) distance
+    height_m   REAL NOT NULL,  -- height of node_b above node_a
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (node_a, node_b)
+);
+
 -- Per-species TDOA orchestration tuning (CRUDable so parameters can be
 -- adjusted without a backend redeploy — see species-TDOA-pipeline design
 -- discussion). species_key matches detections.common_name. The
@@ -389,6 +415,11 @@ REJECTED = "rejected"
 # deliberately, to avoid a footgun where an existing deployment's
 # soundhub.conf doesn't define it.
 TRIGGER_EVENTS_RETENTION_HOURS = 6
+
+# How long raw GPS trial fixes are kept. ~17k rows per node per day at the
+# default 5s poll, so 5 nodes settle at ~2.6M rows. Long enough for both
+# 3-day phases of the trial plus time to look at the results.
+GPS_FIXES_RETENTION_DAYS = 30
 
 # Rollup bucket width for trigger_event_rollups — see rollup_trigger_events().
 TRIGGER_EVENT_ROLLUP_BUCKET_US = 60_000_000  # 1 minute
@@ -1302,6 +1333,110 @@ async def audio_event_summary(
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
+
+
+# ---------------------------------------------------------------------------
+# GPS positioning trial (see gps_trial.py for the comparison itself)
+# ---------------------------------------------------------------------------
+
+async def insert_gps_fix(node_id: str, gps: dict | None) -> bool:
+    """Log one poll's raw `gps` status block. Returns False if it holds no fix."""
+    gps = gps or {}
+    lat, lon = gps.get("latitude"), gps.get("longitude")
+    if not gps.get("available") or not gps.get("receiving") or lat is None or lon is None:
+        return False
+    t_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    async with connect() as conn:
+        await conn.execute(
+            """INSERT OR IGNORE INTO gps_fixes
+               (t_ms, node_id, lat, lon, alt_m, satellites, hdop)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (t_ms, node_id, lat, lon, gps.get("altitudeM"),
+             gps.get("satellites"), gps.get("hdop")),
+        )
+        await conn.commit()
+    return True
+
+
+async def prune_gps_fixes(retention_days: int = GPS_FIXES_RETENTION_DAYS) -> int:
+    """Delete gps_fixes rows older than retention_days. Returns rows deleted."""
+    cutoff_ms = int(
+        (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp() * 1000
+    )
+    async with connect() as conn:
+        cursor = await conn.execute("DELETE FROM gps_fixes WHERE t_ms < ?", (cutoff_ms,))
+        await conn.commit()
+        return max(cursor.rowcount or 0, 0)
+
+
+async def gps_fix_summary(since_ms: int, until_ms: int, min_satellites: int) -> list[dict]:
+    """Per-node fix counts and signal quality over [since_ms, until_ms)."""
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute(
+            """SELECT node_id,
+                      COUNT(*) AS fixes,
+                      SUM(hdop IS NULL) AS low_precision_fixes,
+                      SUM(hdop IS NOT NULL AND alt_m IS NOT NULL
+                          AND COALESCE(satellites, 0) >= ?) AS used_fixes,
+                      AVG(satellites) AS avg_satellites,
+                      AVG(hdop) AS avg_hdop,
+                      MIN(t_ms) AS first_ms,
+                      MAX(t_ms) AS last_ms
+               FROM gps_fixes WHERE t_ms >= ? AND t_ms < ?
+               GROUP BY node_id ORDER BY node_id""",
+            (min_satellites, since_ms, until_ms),
+        )
+        return [dict(row) for row in await cursor.fetchall()]
+
+
+async def gps_minute_means(since_ms: int, until_ms: int,
+                           min_satellites: int) -> dict[str, dict[int, tuple]]:
+    """Usable fixes averaged per node per minute: node_id -> {minute: (lat, lon, alt)}."""
+    async with connect() as conn:
+        cursor = await conn.execute(
+            """SELECT node_id, t_ms / 60000 AS minute, AVG(lat), AVG(lon), AVG(alt_m)
+               FROM gps_fixes
+               WHERE t_ms >= ? AND t_ms < ? AND hdop IS NOT NULL
+                 AND alt_m IS NOT NULL AND COALESCE(satellites, 0) >= ?
+               GROUP BY node_id, minute""",
+            (since_ms, until_ms, min_satellites),
+        )
+        out: dict[str, dict[int, tuple]] = {}
+        for node_id, minute, lat, lon, alt in await cursor.fetchall():
+            out.setdefault(node_id, {})[minute] = (lat, lon, alt)
+        return out
+
+
+async def list_gps_trial_distances() -> dict[tuple[str, str], dict]:
+    """Taped distances keyed by (node_a, node_b), node_a < node_b."""
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute("SELECT * FROM gps_trial_distances")
+        return {(r["node_a"], r["node_b"]): dict(r) for r in await cursor.fetchall()}
+
+
+async def upsert_gps_trial_distance(node_a: str, node_b: str,
+                                    distance_m: float, height_m: float) -> None:
+    """Store a taped distance; height_m is node_b above node_a, in either order."""
+    if node_a > node_b:
+        node_a, node_b, height_m = node_b, node_a, -height_m
+    async with connect() as conn:
+        await conn.execute(
+            """INSERT OR REPLACE INTO gps_trial_distances
+               (node_a, node_b, distance_m, height_m, updated_at) VALUES (?, ?, ?, ?, ?)""",
+            (node_a, node_b, distance_m, height_m, datetime.now(timezone.utc).isoformat()),
+        )
+        await conn.commit()
+
+
+async def delete_gps_trial_distance(node_a: str, node_b: str) -> None:
+    async with connect() as conn:
+        await conn.execute(
+            "DELETE FROM gps_trial_distances WHERE node_a = ? AND node_b = ?",
+            (min(node_a, node_b), max(node_a, node_b)),
+        )
+        await conn.commit()
 
 
 async def insert_trigger_events(node_id: str | None, rows: list[dict]) -> int:

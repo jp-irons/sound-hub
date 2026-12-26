@@ -7,6 +7,7 @@ Reachability + raw status land in the in-memory live-status cache in
 import asyncio
 import logging
 
+import aiosqlite
 import httpx
 
 from . import config, db, registry, routes
@@ -48,6 +49,12 @@ async def _poll_one(client: httpx.AsyncClient, node: dict) -> None:
         # whether the node's GPS is still locked, so the EMA/settle-timer
         # state is just left as-is rather than treated as a lock loss.
         registry.update_gps_ema(node_id, raw_status)
+        # Raw fix log for the GPS positioning trial (gps_trial.py). A database
+        # problem here must not affect reachability or the rest of the poll.
+        try:
+            await db.insert_gps_fix(node_id, raw_status.get("gps"))
+        except aiosqlite.Error as exc:
+            log.warning("Could not log GPS fix for %s: %s", node_id, exc)
         # First successful poll of a node that hasn't been given the hub's
         # address yet (covers add_manual_node's pre-provisioned/unreachable-
         # at-add-time path — see routes.push_hub_address_to_node). Reuses
@@ -186,6 +193,10 @@ async def run() -> None:
                     if deleted:
                         log.info("trigger_events: pruned %d rows older than %dh",
                                   deleted, db.TRIGGER_EVENTS_RETENTION_HOURS)
+                    deleted = await db.prune_gps_fixes()
+                    if deleted:
+                        log.info("gps_fixes: pruned %d rows older than %dd",
+                                  deleted, db.GPS_FIXES_RETENTION_DAYS)
                     next_prune_at = now + TRIGGER_EVENTS_PRUNE_INTERVAL_S
             except asyncio.CancelledError:
                 raise

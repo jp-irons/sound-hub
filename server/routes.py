@@ -14,13 +14,14 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import birdnet_worker, config, correlation, db, onset_detection, registry, species_links, status_mapper, suntimes
+from . import birdnet_worker, config, correlation, db, gps_trial, onset_detection, registry, species_links, status_mapper, suntimes
 from .auth import get_current_user, require_admin, require_node, require_viewer
 from .models import (
     AckStatus,
     ArrayOrigin, ArrayOriginManual, AudioAnalytics, AudioCleanupSettings,
     AudioCleanupSettingsUpdate, AudioEventRecord,
-    AudioAckBody, AudioSampleRequest, DetectionRecord, ManualNodeRequest,
+    AudioAckBody, AudioSampleRequest, DetectionRecord,
+    GpsTrialAnalytics, GpsTrialDistance, ManualNodeRequest,
     NodeAudioSummary, NodeConfigRequest, NodeHeartbeatRequest, NodePosition,
     PositionFromEma,
     NodeRegisterRequest, SentinelRequest,
@@ -2925,6 +2926,55 @@ async def audio_analytics(
         for r in matched[:limit]
     ]
     return AudioAnalytics(summary=summary, events=events)
+
+
+@router.get("/analytics/gps-trial", response_model=GpsTrialAnalytics,
+            dependencies=[Depends(require_viewer)])
+async def gps_trial_analytics(
+    since_ms: int = Query(alias="sinceMs"),
+    until_ms: int = Query(alias="untilMs"),
+    min_satellites: int = Query(default=8, alias="minSatellites", ge=0, le=50),
+):
+    """GPS-derived against known node spacing, per pair and averaging period.
+
+    The range is explicit because it must cover a spell when no node was
+    moved. See gps_trial.py for the method.
+    """
+    if until_ms <= since_ms:
+        raise HTTPException(status_code=422, detail="untilMs must be after sinceMs")
+    minute_means = await db.gps_minute_means(since_ms, until_ms, min_satellites)
+    summary = await db.gps_fix_summary(since_ms, until_ms, min_satellites)
+    # Nodes with fixes but none usable still get listed as (empty) pairs.
+    for row in summary:
+        minute_means.setdefault(row["node_id"], {})
+    pairs = await asyncio.to_thread(
+        gps_trial.compare_pairs, minute_means, await db.list_node_positions(),
+        await db.list_gps_trial_distances(),
+        since_ms // 60_000, until_ms // 60_000,
+    )
+    return GpsTrialAnalytics(since_ms=since_ms, until_ms=until_ms, nodes=summary, pairs=pairs)
+
+
+@router.put("/analytics/gps-trial/distances/{node_a}/{node_b}", status_code=204,
+            dependencies=[Depends(require_admin)])
+async def set_gps_trial_distance(node_a: str, node_b: str, req: GpsTrialDistance):
+    """Store the taped antenna-to-antenna distance for a pair of nodes.
+
+    Kept apart from node_positions so entering it never moves a node on the
+    map or changes what TDOA uses.
+    """
+    if node_a == node_b:
+        raise HTTPException(status_code=422, detail="Choose two different nodes")
+    for node_id in (node_a, node_b):
+        if await registry.get_node(node_id) is None:
+            raise HTTPException(status_code=404, detail=f"Node not found: {node_id}")
+    await db.upsert_gps_trial_distance(node_a, node_b, req.distance_m, req.height_m)
+
+
+@router.delete("/analytics/gps-trial/distances/{node_a}/{node_b}", status_code=204,
+               dependencies=[Depends(require_admin)])
+async def delete_gps_trial_distance(node_a: str, node_b: str):
+    await db.delete_gps_trial_distance(node_a, node_b)
 
 
 @router.get("/analytics/trigger-diag", response_model=TriggerDiagAnalytics, dependencies=[Depends(require_viewer)])
