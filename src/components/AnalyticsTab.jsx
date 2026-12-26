@@ -756,24 +756,9 @@ export default function AnalyticsTab({ isAdmin = false }) {
     }),
   }
 
-  if (error) {
-    return (
-      <div style={{ ...sty.root }}>
-        <div style={{
-          fontSize: 12, padding: '6px 10px', borderRadius: 4,
-          background: 'rgba(244,67,54,0.12)', color: 'var(--red, #f44336)',
-        }}>
-          {error}
-        </div>
-      </div>
-    )
-  }
-
-  if (!data) {
-    return <div style={sty.root}><div style={sty.empty}>Loading…</div></div>
-  }
-
-  const { summary, events } = data
+  // Each sub-tab handles its own loading/error state, so one slow or failed
+  // request never hides the others.
+  const { summary, events } = data ?? { summary: [], events: [] }
 
   return (
     <div style={sty.root}>
@@ -854,7 +839,16 @@ export default function AnalyticsTab({ isAdmin = false }) {
 
       {activeSubTab === 'gps' && <GpsTrialPanel isAdmin={isAdmin} sty={sty} />}
 
-      {activeSubTab === 'events' && (
+      {activeSubTab === 'events' && error && (
+        <div style={{
+          fontSize: 12, padding: '6px 10px', borderRadius: 4,
+          background: 'rgba(244,67,54,0.12)', color: 'var(--red, #f44336)',
+        }}>
+          {error}
+        </div>
+      )}
+      {activeSubTab === 'events' && !error && !data && <div style={sty.empty}>Loading…</div>}
+      {activeSubTab === 'events' && !error && data && (
         <>
           <div>
             <div style={{ ...sty.sectionLabel, marginBottom: 8 }}>Per-node summary</div>

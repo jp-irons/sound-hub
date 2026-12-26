@@ -839,9 +839,31 @@ async def init_db() -> None:
         # on every startup after the first; the first run against an
         # existing large table will take noticeably longer as it builds the
         # index — expected, not a hang.
+        #
+        # 2026-12-26: replaced by a covering version of the same index. At ~6M
+        # retained rows the ratio histogram still hit 504s on the row lookup
+        # it needed per index entry; with the ratios in the index it needs none.
+        await conn.execute("DROP INDEX IF EXISTS idx_trigger_events_t_us")
         await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_trigger_events_t_us "
-            "ON trigger_events(t_us DESC, id DESC)"
+            "CREATE INDEX IF NOT EXISTS idx_trigger_events_t_us_ratios "
+            "ON trigger_events(t_us DESC, id DESC, energy_ratio, flux_ratio, fired, node_id)"
+        )
+
+        # Date-range index for the Analytics tab's push-event list and per-node
+        # summary, which otherwise read all of audio_events (4.8M rows, ~2 min)
+        # per load. Covers every column audio_event_summary() uses. Slow to
+        # build on the first startup only, like the index above.
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audio_events_received_at "
+            "ON audio_events(received_at DESC, id DESC, node_id, triggered, "
+            "detection_count, top_confidence)"
+        )
+
+        # trigger_event_rollups is never pruned and its primary key leads with
+        # node_id, so an all-nodes time range needs its own index.
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trigger_event_rollups_bucket "
+            "ON trigger_event_rollups(bucket_start_us)"
         )
 
         # Seed audio_cleanup_settings with defaults on first run — INSERT OR
@@ -1303,6 +1325,10 @@ async def audio_event_summary(
     last trigger time (triggered=1 only), and the average top_confidence
     among zero-detection pushes (the "how close were the misses" signal —
     NULL if there are no zero-detection pushes in range).
+
+    The + in GROUP BY +node_id matters: without it SQLite groups via
+    idx_audio_events_node_window, reading the whole table for any date range,
+    instead of using idx_audio_events_received_at.
     """
     where = ["1=1"]
     params: list = []
@@ -1327,7 +1353,7 @@ async def audio_event_summary(
                     AVG(CASE WHEN detection_count = 0 THEN top_confidence ELSE NULL END) AS avg_near_miss_confidence
                 FROM audio_events
                 WHERE {' AND '.join(where)}
-                GROUP BY node_id
+                GROUP BY +node_id
                 ORDER BY total_pushes DESC""",
             params,
         )
@@ -1606,21 +1632,32 @@ async def trigger_event_summary() -> list[dict]:
 
     "Near miss" here means a row was recorded (so at least one gate reached
     the node's interesting-ratio threshold) but fired = 0.
+
+    Covers the raw retention window, but adds up trigger_event_rollups rather
+    than millions of raw rows, so counts trail live data by up to ~7 minutes
+    (rollup interval + safety margin). last_t_us is still read live. The + in
+    GROUP BY +node_id keeps SQLite on the time index — see audio_event_summary().
     """
+    since_us = int(
+        (datetime.now(timezone.utc) - timedelta(hours=TRIGGER_EVENTS_RETENTION_HOURS)).timestamp()
+        * 1_000_000
+    )
     async with connect() as conn:
         conn.row_factory = aiosqlite.Row
         cursor = await conn.execute(
             """SELECT
-                   node_id,
-                   COUNT(*) AS total_rows,
-                   SUM(fired) AS fired_rows,
-                   SUM(CASE WHEN fired = 0 THEN 1 ELSE 0 END) AS near_miss_rows,
-                   AVG(energy_ratio) AS avg_energy_ratio,
-                   AVG(flux_ratio) AS avg_flux_ratio,
-                   MAX(t_us) AS last_t_us
-               FROM trigger_events
-               GROUP BY node_id
-               ORDER BY total_rows DESC"""
+                   r.node_id AS node_id,
+                   SUM(entry_count) AS total_rows,
+                   SUM(fired_count) AS fired_rows,
+                   SUM(entry_count - fired_count) AS near_miss_rows,
+                   SUM(energy_ratio_avg * entry_count) / SUM(entry_count) AS avg_energy_ratio,
+                   SUM(flux_ratio_avg * entry_count) / SUM(entry_count) AS avg_flux_ratio,
+                   (SELECT MAX(t_us) FROM trigger_events e WHERE e.node_id = r.node_id) AS last_t_us
+               FROM trigger_event_rollups r
+               WHERE bucket_start_us >= ?
+               GROUP BY +r.node_id
+               ORDER BY total_rows DESC""",
+            (since_us,),
         )
         rows = await cursor.fetchall()
         return [dict(row) for row in rows]
