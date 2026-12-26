@@ -14,13 +14,14 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import birdnet_worker, config, correlation, db, gps_trial, onset_detection, registry, species_links, status_mapper, suntimes
+from . import birdnet_worker, chirp_mode, config, correlation, db, gps_trial, onset_detection, registry, species_links, status_mapper, suntimes
 from .auth import get_current_user, require_admin, require_node, require_viewer
 from .models import (
     AckStatus,
     ArrayOrigin, ArrayOriginManual, AudioAnalytics, AudioCleanupSettings,
     AudioCleanupSettingsUpdate, AudioEventRecord,
-    AudioAckBody, AudioSampleRequest, DetectionRecord,
+    AudioAckBody, AudioSampleRequest, ChirpCalculateRequest, ChirpIncludeRequest,
+    ChirpModeRequest, ChirpSurvey, DetectionRecord,
     GpsTrialAnalytics, GpsTrialDistance, ManualNodeRequest,
     NodeAudioSummary, NodeConfigRequest, NodeHeartbeatRequest, NodePosition,
     PositionFromEma,
@@ -45,6 +46,8 @@ _AUDIO_DIR = os.path.join(os.path.dirname(__file__), "..", "audio")
 # Public alias — audio_cleanup.py prunes this directory on a retention timer
 # and needs the path without reaching into a private module attribute.
 AUDIO_DIR = _AUDIO_DIR
+# Chirp survey audio, kept out of that directory's top level so it isn't pruned.
+_CHIRP_AUDIO_DIR = os.path.join(_AUDIO_DIR, "chirps")
 
 log = logging.getLogger("sound_hub.routes")
 router = APIRouter()
@@ -2438,6 +2441,17 @@ async def _analyze_and_persist_detection(
     AudioRequestMsg.requestId for a hub-initiated push; None for a
     node-initiated push or a sentinel poller pull, neither of which has one.
     """
+    # Ahead of the semaphore: once a survey chirp is recognised, the other
+    # nodes' copies have to be fetched before their buffers move on.
+    if await chirp_mode.check_clip(node_id, fpath, t_start_us, _chirp_node_ids,
+                                   _fetch_audio_direct, _CHIRP_AUDIO_DIR):
+        await db.insert_audio_event(
+            node_id=node_id, triggered=triggered, received_at=_now_iso(),
+            bytes_=bytes_len, analysis_status="skipped_chirp",
+            t_start_us=t_start_us, t_end_us=t_end_us, filename=fname,
+        )
+        return
+
     # Acquired for the whole pipeline (analysis + persistence), not just
     # the run_in_executor call — the goal is capping how many of these
     # background pipelines are actively doing real work at once, not
@@ -2975,6 +2989,84 @@ async def set_gps_trial_distance(node_a: str, node_b: str, req: GpsTrialDistance
                dependencies=[Depends(require_admin)])
 async def delete_gps_trial_distance(node_a: str, node_b: str):
     await db.delete_gps_trial_distance(node_a, node_b)
+
+
+# ---------------------------------------------------------------------------
+# Chirp survey — locating estimated nodes with a speaker (see chirp_mode.py)
+# ---------------------------------------------------------------------------
+
+async def _chirp_node_ids() -> list[str]:
+    return sorted(await _approved_positioned_nodes())
+
+
+@router.get("/chirp-survey", response_model=ChirpSurvey, dependencies=[Depends(require_viewer)])
+async def get_chirp_survey(session_id: int | None = Query(default=None, alias="sessionId")):
+    """Chirp mode's state plus one set of chirps: the one asked for, else the
+    running one, else the latest."""
+    running = await chirp_mode.session_id()
+    sessions = await db.list_chirp_sessions()
+    shown = session_id or running or (sessions[0]["id"] if sessions else None)
+    result, stale = await chirp_mode.result_of(shown) if shown else (None, False)
+    positions = await db.list_node_positions()
+    applied = await db.list_chirp_applied_positions()
+    nodes = []
+    for node_id in await _chirp_node_ids():
+        pos, was = positions[node_id], applied.get(node_id)
+        here = (pos["pos_e"], pos["pos_n"], pos["pos_alt"])
+        # Moved by hand since: the record no longer describes this node.
+        if was and here != (was["pos_e"], was["pos_n"], was["pos_alt"]):
+            was = None
+        nodes.append({"node_id": node_id, "estimated": pos["pos_status"] != "surveyed",
+                      "position": here, "applied": was})
+    return ChirpSurvey(
+        enabled=running is not None, pending=chirp_mode.pending(), session_id=shown,
+        sessions=sessions, nodes=nodes, result=result, result_stale=stale,
+        chirps=await db.list_chirps(shown) if shown else [],
+    )
+
+
+@router.post("/chirp-survey/mode", status_code=204, dependencies=[Depends(require_admin)])
+async def set_chirp_mode(req: ChirpModeRequest):
+    """Turn chirp mode on or off. Turning it on begins a new set of chirps."""
+    await chirp_mode.set_enabled(req.enabled)
+
+
+@router.post("/chirp-survey/restart", status_code=204, dependencies=[Depends(require_admin)])
+async def restart_chirp_survey():
+    """Begin a new set of chirps without turning the mode off."""
+    await chirp_mode.restart()
+
+
+@router.put("/chirp-survey/chirps/{chirp_id}", status_code=204, dependencies=[Depends(require_admin)])
+async def set_chirp_included(chirp_id: int, req: ChirpIncludeRequest):
+    """Choose whether a chirp counts in the next calculation."""
+    if not await db.set_chirp_included(chirp_id, req.included):
+        raise HTTPException(status_code=404, detail="Chirp not found")
+
+
+@router.post("/chirp-survey/sessions/{session_id}/calculate", status_code=204,
+             dependencies=[Depends(require_admin)])
+async def calculate_chirp_survey(session_id: int, req: ChirpCalculateRequest):
+    """Work out the estimated nodes' positions. Moves nothing: see apply."""
+    if await db.get_chirp_session(session_id) is None:
+        raise HTTPException(status_code=404, detail="Chirp set not found")
+    located = await _approved_positioned_nodes()
+    positions = await db.list_node_positions()
+    estimated = {n for n in located if positions[n]["pos_status"] != "surveyed"}
+    await chirp_mode.calculate(session_id, located, estimated, req.temperature_c)
+
+
+@router.post("/chirp-survey/sessions/{session_id}/apply/{node_id}", status_code=204,
+             dependencies=[Depends(require_admin)])
+async def apply_chirp_position(session_id: int, node_id: str):
+    """Move one estimated node to its calculated position."""
+    await chirp_mode.apply(session_id, node_id)
+
+
+@router.post("/chirp-survey/undo/{node_id}", status_code=204, dependencies=[Depends(require_admin)])
+async def undo_chirp_position(node_id: str):
+    """Put a node back where it was before its chirp position was applied."""
+    await chirp_mode.undo(node_id)
 
 
 @router.get("/analytics/trigger-diag", response_model=TriggerDiagAnalytics, dependencies=[Depends(require_viewer)])

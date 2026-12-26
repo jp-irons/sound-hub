@@ -1,5 +1,6 @@
 import { useState, useRef } from 'react'
 import { apiFetch } from '../auth.js'
+import ChirpSurveyPanel from './ChirpSurveyPanel.jsx'
 
 export default function ToolsTab() {
   const [uploading, setUploading]       = useState(false)
@@ -56,12 +57,12 @@ export default function ToolsTab() {
     root: {
       display: 'flex', flexDirection: 'column', height: '100%',
       padding: '16px 20px', gap: 16, boxSizing: 'border-box',
-      overflow: 'hidden',
+      overflow: 'auto',
     },
     section: {
       background: 'var(--surface1, #1e1e1e)',
       border: '1px solid var(--border, #333)',
-      borderRadius: 8, padding: '12px 16px',
+      borderRadius: 8, padding: '12px 16px', flexShrink: 0,
     },
     label: { fontSize: 11, color: 'var(--text-muted, #888)', marginBottom: 6 },
     row: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' },
@@ -82,6 +83,7 @@ export default function ToolsTab() {
 
   return (
     <div style={sty.root}>
+      <ChirpSurveyPanel sty={sty} />
       <div style={sty.section}>
         <div style={sty.label}>ANALYSE WAV FILE</div>
         <div style={sty.row}>

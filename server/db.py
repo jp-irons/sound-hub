@@ -239,6 +239,52 @@ CREATE TABLE IF NOT EXISTS gps_trial_distances (
     PRIMARY KEY (node_a, node_b)
 );
 
+-- Chirp survey (see chirp_mode.py). A session is one set of chirps: from
+-- turning chirp mode on (or Restart) until turning it off. The one with no
+-- ended_at is running, so chirp mode survives a hub restart.
+CREATE TABLE IF NOT EXISTS chirp_sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT,
+    result_json TEXT              -- latest calculation, NULL until there is one
+);
+
+CREATE TABLE IF NOT EXISTS chirps (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id   INTEGER NOT NULL,
+    t_us         INTEGER NOT NULL,  -- earliest arrival, node-clock epoch us
+    nearest_node TEXT NOT NULL,
+    beside       INTEGER NOT NULL,  -- 1 = made beside nearest_node
+    included     INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_chirps_session ON chirps(session_id);
+
+-- One row per node asked, heard or not.
+CREATE TABLE IF NOT EXISTS chirp_arrivals (
+    chirp_id    INTEGER NOT NULL,
+    node_id     TEXT NOT NULL,
+    status      TEXT NOT NULL,     -- 'heard' | 'not_heard' | 'no_audio'
+    t_us        INTEGER,
+    level_db    REAL,
+    spread_us   REAL,
+    buffer_mode TEXT,              -- the node's own word, e.g. 'PSRAM' or 'SD'
+    PRIMARY KEY (chirp_id, node_id)
+) WITHOUT ROWID;
+
+-- Positions applied from a chirp survey, with what they replaced (for undo).
+CREATE TABLE IF NOT EXISTS chirp_applied_positions (
+    node_id        TEXT PRIMARY KEY,
+    session_id     INTEGER NOT NULL,
+    pos_e          REAL NOT NULL,
+    pos_n          REAL NOT NULL,
+    pos_alt        REAL NOT NULL,
+    likely_error_m REAL NOT NULL,
+    old_e          REAL NOT NULL,
+    old_n          REAL NOT NULL,
+    old_alt        REAL NOT NULL,
+    applied_at     TEXT NOT NULL
+);
+
 -- Per-species TDOA orchestration tuning (CRUDable so parameters can be
 -- adjusted without a backend redeploy — see species-TDOA-pipeline design
 -- discussion). species_key matches detections.common_name. The
@@ -1463,6 +1509,150 @@ async def delete_gps_trial_distance(node_a: str, node_b: str) -> None:
             (min(node_a, node_b), max(node_a, node_b)),
         )
         await conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Chirp survey (see chirp_mode.py)
+# ---------------------------------------------------------------------------
+
+async def running_chirp_session() -> int | None:
+    async with connect() as conn:
+        cursor = await conn.execute(
+            "SELECT id FROM chirp_sessions WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
+        )
+        row = await cursor.fetchone()
+        return row[0] if row else None
+
+
+async def end_chirp_sessions(*, start_new: bool) -> int | None:
+    """End any running session; optionally start another and return its id."""
+    now = datetime.now(timezone.utc).isoformat()
+    async with connect() as conn:
+        await conn.execute(
+            "UPDATE chirp_sessions SET ended_at = ? WHERE ended_at IS NULL", (now,)
+        )
+        new_id = None
+        if start_new:
+            cursor = await conn.execute(
+                "INSERT INTO chirp_sessions (started_at) VALUES (?)", (now,)
+            )
+            new_id = cursor.lastrowid
+        await conn.commit()
+        return new_id
+
+
+async def list_chirp_sessions() -> list[dict]:
+    """Sessions that hold any chirps, plus the running one, newest first."""
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute(
+            """SELECT s.id, s.started_at, s.ended_at, COUNT(c.id) AS chirp_count
+               FROM chirp_sessions s LEFT JOIN chirps c ON c.session_id = s.id
+               GROUP BY s.id HAVING COUNT(c.id) > 0 OR s.ended_at IS NULL
+               ORDER BY s.id DESC"""
+        )
+        return [dict(r) for r in await cursor.fetchall()]
+
+
+async def get_chirp_session(session_id: int) -> dict | None:
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute("SELECT * FROM chirp_sessions WHERE id = ?", (session_id,))
+        row = await cursor.fetchone()
+        return dict(row) if row else None
+
+
+async def set_chirp_session_result(session_id: int, result_json: str) -> None:
+    async with connect() as conn:
+        await conn.execute(
+            "UPDATE chirp_sessions SET result_json = ? WHERE id = ?", (result_json, session_id)
+        )
+        await conn.commit()
+
+
+async def insert_chirp(session_id: int, t_us: int, nearest_node: str, beside: bool,
+                       arrivals: list[dict]) -> int:
+    """Save a chirp with one arrival row per node asked, all or nothing."""
+    async with connect() as conn:
+        cursor = await conn.execute(
+            "INSERT INTO chirps (session_id, t_us, nearest_node, beside) VALUES (?, ?, ?, ?)",
+            (session_id, t_us, nearest_node, int(beside)),
+        )
+        chirp_id = cursor.lastrowid
+        await conn.executemany(
+            """INSERT INTO chirp_arrivals
+               (chirp_id, node_id, status, t_us, level_db, spread_us, buffer_mode)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            [(chirp_id, a["node_id"], a["status"], a.get("t_us"), a.get("level_db"),
+              a.get("spread_us"), a.get("buffer_mode")) for a in arrivals],
+        )
+        await conn.commit()
+        return chirp_id
+
+
+async def list_chirps(session_id: int) -> list[dict]:
+    """Chirps in a session, oldest first, each with its "arrivals" list."""
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute(
+            "SELECT * FROM chirps WHERE session_id = ? ORDER BY t_us", (session_id,)
+        )
+        chirps = {r["id"]: {**dict(r), "arrivals": []} for r in await cursor.fetchall()}
+        cursor = await conn.execute(
+            """SELECT a.* FROM chirp_arrivals a JOIN chirps c ON c.id = a.chirp_id
+               WHERE c.session_id = ? ORDER BY a.node_id""", (session_id,)
+        )
+        for r in await cursor.fetchall():
+            chirps[r["chirp_id"]]["arrivals"].append(dict(r))
+        return list(chirps.values())
+
+
+async def set_chirp_included(chirp_id: int, included: bool) -> bool:
+    async with connect() as conn:
+        cursor = await conn.execute(
+            "UPDATE chirps SET included = ? WHERE id = ?", (int(included), chirp_id)
+        )
+        await conn.commit()
+        return cursor.rowcount > 0
+
+
+async def list_chirp_applied_positions() -> dict[str, dict]:
+    async with connect() as conn:
+        conn.row_factory = aiosqlite.Row
+        cursor = await conn.execute("SELECT * FROM chirp_applied_positions")
+        return {r["node_id"]: dict(r) for r in await cursor.fetchall()}
+
+
+async def move_node_for_chirps(node_id: str, expected: tuple, new: tuple,
+                               applied: dict | None) -> bool:
+    """Move an estimated node, leaving the rest of its position row alone.
+
+    Returns False, changing nothing, if the node is no longer estimated or no
+    longer at `expected`. applied is the undo record to keep, or None when
+    this is itself the undo.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    async with connect() as conn:
+        cursor = await conn.execute(
+            """UPDATE node_positions SET pos_e = ?, pos_n = ?, pos_alt = ?, updated_at = ?
+               WHERE node_id = ? AND pos_status = 'estimated'
+                 AND pos_e = ? AND pos_n = ? AND pos_alt = ?""",
+            (*new, now, node_id, *expected),
+        )
+        if cursor.rowcount != 1:
+            return False
+        if applied is None:
+            await conn.execute("DELETE FROM chirp_applied_positions WHERE node_id = ?", (node_id,))
+        else:
+            await conn.execute(
+                """INSERT OR REPLACE INTO chirp_applied_positions
+                   (node_id, session_id, pos_e, pos_n, pos_alt, likely_error_m,
+                    old_e, old_n, old_alt, applied_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (node_id, applied["session_id"], *new, applied["likely_error_m"], *expected, now),
+            )
+        await conn.commit()
+        return True
 
 
 async def insert_trigger_events(node_id: str | None, rows: list[dict]) -> int:

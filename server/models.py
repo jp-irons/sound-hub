@@ -3,6 +3,7 @@ from enum import Enum
 from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic.alias_generators import to_camel
 
 
 class AckStatus(str, Enum):
@@ -804,6 +805,118 @@ class GpsTrialAnalytics(BaseModel):
     pairs: list[GpsTrialPair]
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+# ---------------------------------------------------------------------------
+# Chirp survey (/api/chirp-survey, see chirp_mode.py)
+# ---------------------------------------------------------------------------
+
+class _ChirpModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class ChirpModeRequest(_ChirpModel):
+    enabled: bool
+
+
+class ChirpIncludeRequest(_ChirpModel):
+    included: bool
+
+
+class ChirpCalculateRequest(_ChirpModel):
+    temperature_c: Optional[float] = Field(
+        default=None, ge=-10, le=50,
+        description="Air temperature during the survey; tightens the speed of sound",
+    )
+
+
+class ChirpSession(_ChirpModel):
+    id: int
+    started_at: str
+    ended_at: Optional[str]
+    chirp_count: int
+
+
+class ChirpArrival(_ChirpModel):
+    node_id: str
+    status: Literal["heard", "not_heard", "no_audio"]
+    t_us: Optional[int]
+    level_db: Optional[float]
+    spread_us: Optional[float]
+    buffer_mode: Optional[str]
+
+
+class ChirpRecord(_ChirpModel):
+    id: int
+    t_us: int
+    nearest_node: str
+    beside: bool = Field(description="Made beside nearest_node, not out in the open")
+    included: bool
+    arrivals: list[ChirpArrival]
+
+
+class ChirpAppliedPosition(_ChirpModel):
+    session_id: int
+    likely_error_m: float
+    old_e: float
+    old_n: float
+    old_alt: float
+    applied_at: str
+
+
+class ChirpSurveyNode(_ChirpModel):
+    node_id: str
+    estimated: bool
+    position: tuple[float, float, float] = Field(description="E, N, Alt in metres")
+    applied: Optional[ChirpAppliedPosition]
+
+
+class ChirpNodeResult(_ChirpModel):
+    node_id: str
+    old: tuple[float, float, float]
+    new: tuple[float, float, float]
+    moved_m: float
+    likely_error_m: float
+
+
+class ChirpIgnoredArrival(_ChirpModel):
+    chirp_id: int
+    node_id: str
+
+
+class ChirpDistanceCheck(_ChirpModel):
+    """A distance between surveyed nodes, as the chirps alone would have it."""
+    node_a: str
+    node_b: str
+    surveyed_m: float
+    chirp_m: float
+    likely_error_m: float
+
+
+class ChirpResult(_ChirpModel):
+    calculated_at: str
+    temperature_c: Optional[float]
+    nodes: list[ChirpNodeResult]
+    speed_of_sound: float
+    misfit_m: float
+    used: list[int]
+    left_out: list[int]
+    not_beside: list[int]
+    ignored: list[ChirpIgnoredArrival]
+    distances: list[ChirpDistanceCheck]
+    mixed_buffers: bool = Field(description="Nodes on SD and PSRAM buffers were mixed")
+
+
+class ChirpSurvey(_ChirpModel):
+    """Response for GET /api/chirp-survey."""
+    enabled: bool
+    pending: int
+    session_id: Optional[int]
+    sessions: list[ChirpSession]
+    nodes: list[ChirpSurveyNode]
+    chirps: list[ChirpRecord]
+    result: Optional[ChirpResult]
+    result_stale: bool
 
 
 class GpsTrialDistance(BaseModel):
