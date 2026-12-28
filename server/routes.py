@@ -2949,7 +2949,7 @@ async def gps_trial_analytics(
     until_ms: int = Query(alias="untilMs"),
     min_satellites: int = Query(default=8, alias="minSatellites", ge=0, le=50),
 ):
-    """GPS-derived against known node spacing, per pair and averaging period.
+    """GPS-derived against known positions, per node and per pair of nodes.
 
     The range is explicit because it must cover a spell when no node was
     moved. See gps_trial.py for the method.
@@ -2961,12 +2961,16 @@ async def gps_trial_analytics(
     # Nodes with fixes but none usable still get listed as (empty) pairs.
     for row in summary:
         minute_means.setdefault(row["node_id"], {})
+    stored = await db.list_node_positions()
+    origin = await db.get_array_origin()
+    span = since_ms // 60_000, until_ms // 60_000
+    positions = await asyncio.to_thread(
+        gps_trial.compare_nodes, minute_means, stored, origin, *span)
     pairs = await asyncio.to_thread(
-        gps_trial.compare_pairs, minute_means, await db.list_node_positions(),
-        await db.list_gps_trial_distances(),
-        since_ms // 60_000, until_ms // 60_000,
-    )
-    return GpsTrialAnalytics(since_ms=since_ms, until_ms=until_ms, nodes=summary, pairs=pairs)
+        gps_trial.compare_pairs, minute_means, stored,
+        await db.list_gps_trial_distances(), *span)
+    return GpsTrialAnalytics(since_ms=since_ms, until_ms=until_ms, nodes=summary,
+                             has_origin=origin is not None, positions=positions, pairs=pairs)
 
 
 @router.put("/analytics/gps-trial/distances/{node_a}/{node_b}", status_code=204,

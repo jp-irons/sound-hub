@@ -778,7 +778,7 @@ class GpsTrialPeriod(BaseModel):
     median_height_error_m: Optional[float] = Field(alias="medianHeightErrorM")
     worst_height_error_m: Optional[float] = Field(alias="worstHeightErrorM")
     scatter_m: Optional[float] = Field(
-        alias="scatterM", description="Largest horizontal shift from the pair's own mean"
+        alias="scatterM", description="Largest horizontal shift from the periods' own mean"
     )
     windows: list[GpsTrialWindow] = Field(description="Longest period only")
 
@@ -797,11 +797,27 @@ class GpsTrialPair(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+class GpsTrialPosition(BaseModel):
+    """A node's average GPS position against its stored one (E, N, Alt metres)."""
+    node_id: str = Field(alias="nodeId")
+    surveyed: bool = Field(description="False: the stored position is itself an estimate")
+    minutes: int = Field(description="Minutes with a usable fix")
+    stored: tuple[float, float, float]
+    gps: tuple[float, float, float]
+    difference: tuple[float, float, float] = Field(description="GPS minus stored")
+    horizontal_m: float = Field(alias="horizontalM")
+    periods: list[GpsTrialPeriod]
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class GpsTrialAnalytics(BaseModel):
     """Response for GET /api/analytics/gps-trial."""
     since_ms: int = Field(alias="sinceMs")
     until_ms: int = Field(alias="untilMs")
     nodes: list[GpsTrialNode]
+    has_origin: bool = Field(alias="hasOrigin", description="Without one, positions is empty")
+    positions: list[GpsTrialPosition]
     pairs: list[GpsTrialPair]
 
     model_config = ConfigDict(populate_by_name=True)

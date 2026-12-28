@@ -1,5 +1,5 @@
-// GPS positioning trial — how well does GPS-derived spacing between nodes
-// match the taped spacing, and does averaging for longer help? The maths is
+// GPS positioning trial — how well do GPS-derived positions, and the spacing
+// between them, match the known ones, and does averaging for longer help? The maths is
 // server-side (server/gps_trial.py); this only picks a range and shows it.
 import { useState, useEffect, useCallback } from 'react'
 import { apiFetch } from '../auth.js'
@@ -20,6 +20,9 @@ const PERIOD_LABEL = { 30: '30 min', 360: '6 h', 1440: '24 h' }
 
 const metres = (v) => (v == null ? '—' : `${v.toFixed(2)} m`)
 const signed = (v) => (v == null ? '—' : `${v > 0 ? '+' : ''}${v.toFixed(2)} m`)
+
+const HEADING = { e: ['E', 'W'], n: ['N', 'S'] }
+const toward = (v, axis) => `${Math.abs(v).toFixed(2)} m ${HEADING[axis][v < 0 ? 1 : 0]}`
 
 // Same bands as the trial plan: under 0.5 m good, up to 1 m marginal.
 function errorColor(v) {
@@ -105,6 +108,65 @@ function MeasuredDistance({ pair, isAdmin, sty, onChanged }) {
         <button className="btn" onClick={() => send({ method: 'DELETE' })}>Clear</button>
       )}
       {error && <span style={{ color: 'var(--red, #f44336)' }}>{error}</span>}
+    </div>
+  )
+}
+
+function PositionsTable({ positions, sty }) {
+  const surveyed = positions.filter(p => p.surveyed)
+  const mean = (i) => surveyed.reduce((sum, p) => sum + p.difference[i], 0) / surveyed.length
+  const place = ([e, n, alt]) => `${toward(e, 'e')}, ${toward(n, 'n')}, ${signed(alt)}`
+  const muted = { ...sty.td, color: 'var(--text-muted, #888)' }
+  return (
+    <div style={{ ...sty.tableWrap, flexShrink: 0 }}>
+      <table style={sty.table}>
+        <thead>
+          <tr>
+            <th style={sty.th}>Node</th>
+            <th style={sty.th} title="East or west, north or south, and height, from the array origin">Position on the hub</th>
+            <th style={sty.th}>GPS average</th>
+            <th style={sty.th}>Time averaged</th>
+            <th style={sty.th}>Difference</th>
+            <th style={sty.th}>Direction</th>
+            <th style={sty.th}>Height difference</th>
+            {positions[0].periods.map(p => (
+              <th key={p.minutes} style={sty.th} title={`Typical horizontal difference if GPS were averaged for only ${PERIOD_LABEL[p.minutes]}`}>
+                Typical, {PERIOD_LABEL[p.minutes]}
+              </th>
+            ))}
+            <th style={sty.th} title="Largest horizontal shift of any one 24 h average from the mean of them all. Needs at least two full days.">Largest 24 h shift</th>
+          </tr>
+        </thead>
+        <tbody>
+          {positions.map(p => {
+            // A difference from a rough estimate isn't a GPS error, so don't grade it.
+            const grade = (v) => ({ ...sty.td, color: p.surveyed ? errorColor(v) : undefined })
+            const [e, n, alt] = p.difference
+            return (
+              <tr key={p.nodeId}>
+                <td style={sty.td}><span style={sty.nodeCol}>{p.nodeId}</span> ({p.surveyed ? 'surveyed' : 'estimated'})</td>
+                <td style={sty.td}>{place(p.stored)}</td>
+                <td style={sty.td}>{place(p.gps)}</td>
+                <td style={sty.td}>{(p.minutes / 60).toFixed(1)} h</td>
+                <td style={grade(p.horizontalM)}>{metres(p.horizontalM)}</td>
+                <td style={sty.td}>{toward(e, 'e')}, {toward(n, 'n')}</td>
+                <td style={sty.td}>{signed(alt)}</td>
+                {p.periods.map(w => <td key={w.minutes} style={grade(w.medianErrorM)}>{metres(w.medianErrorM)}</td>)}
+                <td style={sty.td}>{metres(p.periods[p.periods.length - 1].scatterM)}</td>
+              </tr>
+            )
+          })}
+          {surveyed.length > 1 && (
+            <tr>
+              <td style={muted} colSpan={4}>Average of the surveyed nodes</td>
+              <td style={muted}>{metres(Math.hypot(mean(0), mean(1)))}</td>
+              <td style={muted}>{toward(mean(0), 'e')}, {toward(mean(1), 'n')}</td>
+              <td style={muted}>{signed(mean(2))}</td>
+              <td style={muted} colSpan={positions[0].periods.length + 1} />
+            </tr>
+          )}
+        </tbody>
+      </table>
     </div>
   )
 }
@@ -215,7 +277,7 @@ export default function GpsTrialPanel({ isAdmin = false, sty }) {
         <button className="btn" onClick={fetchTrial}>Refresh</button>
       </div>
       <div style={{ fontSize: 12, color: 'var(--text-muted, #888)' }}>
-        Choose a range in which no node was moved. Only times when both nodes of a pair had a usable fix are compared.
+        Choose a range in which no node was moved.
       </div>
 
       {error && <div style={{ fontSize: 12, color: 'var(--red, #f44336)' }}>{error}</div>}
@@ -258,7 +320,21 @@ export default function GpsTrialPanel({ isAdmin = false, sty }) {
               </tbody>
             </table>
           </div>
+          <div style={sty.sectionLabel}>GPS against each node's position</div>
+          {data.positions.length > 0 ? (
+            <>
+              <div style={{ fontSize: 12, color: 'var(--text-muted, #888)' }}>
+                Includes any error in the array origin, which shifts every node the same way. An estimated position may itself be what's wrong.
+              </div>
+              <PositionsTable positions={data.positions} sty={sty} />
+            </>
+          ) : (
+            <div style={sty.empty}>{data.hasOrigin ? 'No node has both a position and a usable fix in this range.' : 'Set the array origin to compare positions.'}</div>
+          )}
           <div style={sty.sectionLabel}>GPS against measured spacing</div>
+          <div style={{ fontSize: 12, color: 'var(--text-muted, #888)' }}>
+            Only times when both nodes of a pair had a usable fix are compared.
+          </div>
           {data.pairs.map(p => (
             <PairCard key={`${p.nodeA}|${p.nodeB}`} pair={p} isAdmin={isAdmin} sty={sty} onChanged={fetchTrial} />
           ))}

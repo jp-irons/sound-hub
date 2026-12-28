@@ -1,12 +1,15 @@
-"""GPS positioning trial — compares GPS-derived node spacing with measured spacing.
+"""GPS positioning trial — compares GPS-derived positions with the known ones.
 
 Pure calculation, no I/O: routes.py feeds it per-minute averages from the
 gps_fixes table (see db.gps_minute_means) and the known node geometry.
 
-Everything is done per *pair* of nodes, using only minutes where both nodes
-have fixes. Nodes this close together share most of the satellite and
+compare_pairs() is the real test. It works per *pair* of nodes, using only
+minutes where both have fixes. Nodes this close together share most of the satellite and
 atmospheric error, so differencing simultaneous fixes cancels it — and TDOA
 only depends on relative positions anyway.
+
+compare_nodes() sets each node's own average against its stored position. That
+also picks up any error in the array origin, and whatever error the nodes share.
 """
 import math
 from itertools import combinations
@@ -65,7 +68,8 @@ def _median(values: list[float]) -> float:
 
 def _window_stats(diffs: dict[int, tuple[float, float, float]], start_minute: int,
                   end_minute: int, length: int, ref: Optional[dict]) -> dict:
-    """Stats for one pair and averaging period. diffs: minute -> (dE, dN, dAlt)."""
+    """Stats for one averaging period. diffs: minute -> (dE, dN, dAlt), either
+    between two nodes or between a node and its stored position."""
     buckets: dict[int, list[tuple[float, float, float]]] = {}
     for minute, d in diffs.items():
         buckets.setdefault((minute - start_minute) // length, []).append(d)
@@ -96,11 +100,46 @@ def _window_stats(diffs: dict[int, tuple[float, float, float]], start_minute: in
                    median_height_error_m=_median(h_errs), worst_height_error_m=max(h_errs))
     if len(windows) >= 2:
         # Largest shift of the horizontal offset from its own mean. Needs no
-        # known distance, so it is the one figure available for every pair.
+        # known distance, so it is available for every pair.
         me = sum(w["e"] for w in windows) / len(windows)
         mn = sum(w["n"] for w in windows) / len(windows)
         out["scatter_m"] = max(math.hypot(w["e"] - me, w["n"] - mn) for w in windows)
     return out
+
+
+def compare_nodes(minute_means: dict[str, dict[int, tuple[float, float, float]]],
+                  positions: dict[str, dict], origin: Optional[dict],
+                  start_minute: int, end_minute: int) -> list[dict]:
+    """Each node's average GPS position against its stored one.
+
+    Differences are GPS minus stored, in metres. Nodes without a full stored
+    position or any usable fix are left out, as is everything when there is no
+    array origin to place the stored offsets on the earth.
+    """
+    if origin is None:
+        return []
+    lat_m, lon_m = metres_per_degree(origin["lat"])
+    exact = {"horizontal_m": 0.0, "height_m": 0.0}
+    results = []
+    for node_id, minutes in sorted(minute_means.items()):
+        pos = positions.get(node_id) or {}
+        stored = tuple(pos.get(k) for k in ("pos_e", "pos_n", "pos_alt"))
+        if not minutes or None in stored:
+            continue
+        diffs = {t: ((lon - origin["lon"]) * lon_m - stored[0],
+                     (lat - origin["lat"]) * lat_m - stored[1],
+                     alt - origin["alt_m"] - stored[2])
+                 for t, (lat, lon, alt) in minutes.items()}
+        diff = tuple(sum(d[i] for d in diffs.values()) / len(diffs) for i in range(3))
+        results.append({
+            "node_id": node_id, "surveyed": pos["pos_status"] == "surveyed",
+            "minutes": len(diffs), "stored": stored,
+            "gps": tuple(s + d for s, d in zip(stored, diff)),
+            "difference": diff, "horizontal_m": math.hypot(diff[0], diff[1]),
+            "periods": [_window_stats(diffs, start_minute, end_minute, length, exact)
+                        for length in WINDOW_MINUTES],
+        })
+    return results
 
 
 def compare_pairs(minute_means: dict[str, dict[int, tuple[float, float, float]]],

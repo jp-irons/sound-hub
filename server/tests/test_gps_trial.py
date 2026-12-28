@@ -43,6 +43,27 @@ def test_shared_drift_cancels_and_error_is_reported():
     assert len(pair["periods"][-1]["windows"]) == 2
 
 
+def test_node_average_is_compared_with_its_stored_position():
+    origin = {"lat": LAT0, "lon": LON0, "alt_m": 40.0}
+    pos = {"a": {"pos_e": 5.0, "pos_n": -2.0, "pos_alt": 3.0, "pos_status": "surveyed"},
+           "b": {"pos_e": 0.0, "pos_n": 0.0, "pos_alt": 0.0, "pos_status": "estimated"},
+           "c": {"pos_e": 0.0, "pos_n": 0.0, "pos_alt": None, "pos_status": "estimated"}}
+    # a reads 0.3 m east, 0.4 m south and 1 m high; its first day wanders 1 m
+    # further east and its second 1 m back west.
+    means = {"a": {t: at(5.3 + (1 if t < 1440 else -1), -2.4, 44.0) for t in range(2880)},
+             "b": {}, "c": {0: at(0, 0)}, "new": {0: at(0, 0)}}
+    a, = gps_trial.compare_nodes(means, pos, origin, 0, 2880)   # the rest can't be compared
+    assert (a["node_id"], a["surveyed"], a["minutes"]) == ("a", True, 2880)
+    assert a["difference"] == pytest.approx((0.3, -0.4, 1.0), abs=1e-3)
+    assert a["gps"] == pytest.approx((5.3, -2.4, 4.0), abs=1e-3)
+    assert a["horizontal_m"] == pytest.approx(0.5, abs=1e-3)
+    day = a["periods"][-1]
+    assert day["worst_error_m"] == pytest.approx(math.hypot(1.3, 0.4), abs=1e-3)
+    assert day["median_height_error_m"] == pytest.approx(1.0, abs=1e-6)
+    assert day["scatter_m"] == pytest.approx(1.0, abs=1e-3)
+    assert gps_trial.compare_nodes(means, pos, None, 0, 2880) == []
+
+
 def test_only_common_minutes_and_well_covered_windows_count():
     means = {"a": {t: at(0, 0) for t in range(60)},
              "b": {t: at(5, 0) for t in range(40)}}
@@ -109,6 +130,7 @@ def test_log_and_report_through_the_api(client):
     assert (a["fixes"], a["usedFixes"], a["lowPrecisionFixes"]) == (3, 1, 1)
     pair, = body["pairs"]
     assert pair["reference"] == {"horizontalM": 4.0, "heightM": -3.0, "source": "measured"}
+    assert (body["hasOrigin"], body["positions"]) == (False, [])
     # At a minute boundary the two fixes may land in different minutes.
     if pair["commonMinutes"]:
         assert pair["gpsHorizontalM"] == pytest.approx(6.0, abs=0.01)
@@ -116,6 +138,15 @@ def test_log_and_report_through_the_api(client):
     assert client.delete(f"{url}/a/b").status_code == 204
     body = client.get("/api/analytics/gps-trial", params=params).json()
     assert body["pairs"][0]["reference"] is None
+
+    async def place():
+        await db.set_array_origin(lat=LAT0, lon=LON0, alt_m=30.0, set_from=None, set_at="")
+        await db.upsert_node_position("b", pos_e=5.0, pos_n=0.0, pos_alt=10.0,
+                                      pos_status="estimated", updated_at="")
+    asyncio.run(place())
+    b, = client.get("/api/analytics/gps-trial", params=params).json()["positions"]
+    assert (b["nodeId"], b["surveyed"], b["minutes"]) == ("b", False, 1)
+    assert b["difference"] == pytest.approx([1.0, 0.0, 0.0], abs=1e-6)
 
 
 def test_prune_removes_only_old_fixes(client):
