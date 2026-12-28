@@ -10,6 +10,8 @@ const HOUR_MS = 60 * 60 * 1000
 // There is deliberately no "all" option: a range that spans a node being
 // moved would average two different positions together.
 const RANGES = [
+  { key: '30min',  label: 'Last 30 min', hours: 0.5 },
+  { key: '6h',     label: 'Last 6 h',    hours: 6 },
   { key: '24h',    label: 'Last 24 h',   hours: 24 },
   { key: '3d',     label: 'Last 3 days', hours: 72 },
   { key: '7d',     label: 'Last 7 days', hours: 168 },
